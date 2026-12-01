@@ -29,6 +29,7 @@ actions!(
         NewWindow,
         FocusSessionSearch,
         FindInActiveView,
+        SaveActiveFile,
         ClearTerminal,
         TerminalTab,
         TerminalTabPrev,

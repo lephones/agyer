@@ -23,8 +23,8 @@ use crate::backend::{
 };
 use crate::config::AppConfig;
 use crate::fs_guard::{
-    inspect_sample, is_ignored_dir_name, mime_hint_for_path, sort_dir_entries,
-    truncate_dir_entries, DirEntry, DirListing, FileContent, FileKind, FileMeta,
+    inspect_sample, is_ignored_dir_name, is_protected_agy_internal_path, mime_hint_for_path,
+    sort_dir_entries, truncate_dir_entries, DirEntry, DirListing, FileContent, FileKind, FileMeta,
     DEFAULT_MAX_DIR_ENTRIES, SAMPLE_BYTES_LEN,
 };
 use crate::session_db::read_local_conversation_projects;
@@ -340,6 +340,41 @@ impl HostBackend for LocalBackend {
         })
     }
 
+    async fn write_file_bytes(&self, path: &str, bytes: &[u8]) -> Result<FileMeta> {
+        let resolved = self.expand_local_path(path);
+        let display_path = resolved.to_string_lossy().into_owned();
+        let home_str = dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
+
+        if is_protected_agy_internal_path(&display_path, home_str.as_deref()) {
+            return Err(BackendError::PermissionDenied(format!(
+                "禁止直接写入 agy 内部目录文件（仅限只读浏览）: {display_path}"
+            )));
+        }
+        // Also check canonicalized target/parent to prevent symlink escapes into agy internals.
+        if let Ok(canon) = tokio::fs::canonicalize(&resolved).await {
+            let canon_str = canon.to_string_lossy();
+            if is_protected_agy_internal_path(&canon_str, home_str.as_deref()) {
+                return Err(BackendError::PermissionDenied(format!(
+                    "禁止直接写入 agy 内部目录文件（仅限只读浏览）: {display_path}"
+                )));
+            }
+        }
+
+        if let Ok(meta) = tokio::fs::metadata(&resolved).await {
+            if meta.is_dir() {
+                return Err(BackendError::InvalidPath(format!(
+                    "cannot write to directory path: {display_path}"
+                )));
+            }
+        }
+
+        tokio::fs::write(&resolved, bytes)
+            .await
+            .map_err(|e| map_fs_error(e, &display_path))?;
+
+        self.stat_file(&display_path).await
+    }
+
     async fn spawn_shell_pty(
         &self,
         initial_cwd: Option<&str>,
@@ -568,6 +603,23 @@ fn read_local_dir_sync(dir: &Path, display_path: &str, max_entries: usize) -> Re
     })
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_executable_in_path(bin: &str, inherited_path: Option<&str>) -> PathBuf {
     let bin_path = Path::new(bin);
     if bin.contains('/') || bin_path.is_absolute() {
@@ -576,20 +628,32 @@ fn resolve_executable_in_path(bin: &str, inherited_path: Option<&str>) -> PathBu
     if let Some(path_str) = inherited_path.filter(|p| !p.is_empty()) {
         for dir in std::env::split_paths(path_str) {
             let candidate = dir.join(bin);
-            if candidate.is_file() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = std::fs::metadata(&candidate) {
-                        if meta.permissions().mode() & 0o111 != 0 {
-                            return candidate;
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                {
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    if let Some(env_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&env_path) {
+            let candidate = dir.join(bin);
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    if bin == "agy" {
+        if let Some(home) = dirs::home_dir() {
+            for rel in [".local/bin/agy", ".gemini/antigravity-cli/bin/agy"] {
+                let candidate = home.join(rel);
+                if is_executable_file(&candidate) {
                     return candidate;
                 }
+            }
+        }
+        for abs in ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"] {
+            let candidate = PathBuf::from(abs);
+            if is_executable_file(&candidate) {
+                return candidate;
             }
         }
     }

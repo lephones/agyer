@@ -147,6 +147,7 @@ pub trait HostBackend: Send + Sync {
     async fn list_dir(&self, path: &str, max_entries: usize) -> Result<DirListing>;
     async fn stat_file(&self, path: &str) -> Result<FileMeta>;
     async fn read_file_bytes(&self, path: &str, max_bytes: Option<u64>) -> Result<FileContent>;
+    async fn write_file_bytes(&self, path: &str, bytes: &[u8]) -> Result<FileMeta>;
     async fn spawn_shell_pty(
         &self,
         initial_cwd: Option<&str>,

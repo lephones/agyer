@@ -26,8 +26,8 @@ use crate::app_types::{
     format_window_title, AppGlobals, ClearTerminal, ClipboardSingleLineJoin,
     ClipboardSingleLineSpace, CloseActiveTab, FindInActiveView, FocusSessionSearch, FocusTab1,
     FocusTab2, FocusTab3, FocusTab4, FocusTab5, FocusTab6, FocusTab7, FocusTab8, FocusTab9,
-    NewManualTerminal, NewWindow, OpenPreferences, OpenScriptsDir, QuitApp, TerminalTab,
-    TerminalTabPrev, ToggleFilesSidebar, ToggleSessionsSidebar, TokioRuntimeGlobal,
+    NewManualTerminal, NewWindow, OpenPreferences, OpenScriptsDir, QuitApp, SaveActiveFile,
+    TerminalTab, TerminalTabPrev, ToggleFilesSidebar, ToggleSessionsSidebar, TokioRuntimeGlobal,
 };
 use crate::workspace::{WindowLauncherGlobal, WorkspaceView};
 
@@ -91,6 +91,7 @@ fn bind_global_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-shift-f", FocusSessionSearch, None),
         KeyBinding::new("cmd-f", FindInActiveView, None),
+        KeyBinding::new("cmd-s", SaveActiveFile, None),
         KeyBinding::new("cmd-k", ClearTerminal, None),
         KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-q", QuitApp, None),

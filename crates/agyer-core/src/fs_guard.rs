@@ -14,6 +14,66 @@ pub const DEFAULT_MAX_DIR_ENTRIES: usize = 2_000;
 /// Initial sample size inspected before reading full file contents (GEMINI.md §8.1).
 pub const SAMPLE_BYTES_LEN: usize = 8 * 1024;
 
+/// Relative path under `$HOME` containing `agy` internal files that must NEVER be written
+/// directly by `agyer` (GEMINI.md §1.4).
+pub const AGY_INTERNAL_DIR_REL: &str = ".gemini/antigravity-cli";
+
+/// Returns `true` if `path` points to or resides inside `~/.gemini/antigravity-cli`
+/// (e.g. `brain/<id>`, `conversation_summaries.db`, tokens, settings).
+///
+/// Any write attempt targeting a protected path MUST be rejected.
+pub fn is_protected_agy_internal_path(path: &str, home_dir: Option<&str>) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let expanded = if trimmed == "~" {
+        home_dir.unwrap_or("~").to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        match home_dir {
+            Some(home) => format!("{}/{}", home.trim_end_matches('/'), rest),
+            None => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    // Lexically normalize `.` and `..` segments to prevent trivial traversal bypasses.
+    let mut normalized_parts: Vec<&str> = Vec::new();
+    let is_abs = expanded.starts_with('/');
+    for seg in expanded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                normalized_parts.pop();
+            }
+            other => normalized_parts.push(other),
+        }
+    }
+    let normalized = if is_abs {
+        format!("/{}", normalized_parts.join("/"))
+    } else {
+        normalized_parts.join("/")
+    };
+
+    if let Some(home) = home_dir.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) {
+        let protected_root = format!("{home}/{AGY_INTERNAL_DIR_REL}");
+        if normalized == protected_root
+            || normalized
+                .strip_prefix(&protected_root)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+
+    normalized == AGY_INTERNAL_DIR_REL
+        || normalized.ends_with(&format!("/{AGY_INTERNAL_DIR_REL}"))
+        || normalized.contains(&format!("/{AGY_INTERNAL_DIR_REL}/"))
+        || normalized.starts_with(&format!("{AGY_INTERNAL_DIR_REL}/"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileKind {
     Text,
@@ -479,5 +539,34 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn protected_agy_internal_path_blocks_all_internal_variants_and_allows_workspace() {
+        let home = Some("/Users/alice");
+        assert!(is_protected_agy_internal_path(
+            "/Users/alice/.gemini/antigravity-cli/brain/abc/plan.md",
+            home
+        ));
+        assert!(is_protected_agy_internal_path(
+            "~/.gemini/antigravity-cli/conversation_summaries.db",
+            home
+        ));
+        assert!(is_protected_agy_internal_path(
+            "/Users/alice/project/../.gemini/antigravity-cli/settings.json",
+            home
+        ));
+        assert!(is_protected_agy_internal_path(
+            "/home/ubuntu/.gemini/antigravity-cli/brain/id/notes.md",
+            None
+        ));
+        assert!(!is_protected_agy_internal_path(
+            "/Users/alice/project/README.md",
+            home
+        ));
+        assert!(!is_protected_agy_internal_path(
+            "/Users/alice/.gemini/other-tool/file.md",
+            home
+        ));
     }
 }

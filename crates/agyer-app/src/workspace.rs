@@ -36,11 +36,12 @@ use crate::app_types::{
     ClipboardSingleLineSpace, CloseActiveTab, FileTabState, FindInActiveView, FocusSessionSearch,
     FocusTab1, FocusTab2, FocusTab3, FocusTab4, FocusTab5, FocusTab6, FocusTab7, FocusTab8,
     FocusTab9, NewManualTerminal, OpenFileCallback, OpenFileRequest, OpenPreferences,
-    OpenScriptsDir, OpenUrlCallback, SessionViewItem, TabDescriptor, TabId, TabKind, TerminalId,
+    OpenScriptsDir, OpenUrlCallback, SaveActiveFile, SessionViewItem, TabDescriptor, TabId,
+    TabKind, TerminalId,
     ToggleFilesSidebar, ToggleSessionsSidebar, TokioRuntimeGlobal, WorkspaceEvent,
     WorkspaceEventCallback,
 };
-use crate::code_viewer::{CodeViewerView, ViewerActionCallback};
+use crate::code_viewer::{CodeViewerView, ViewerActionCallback, ViewerSaveCallback};
 use crate::image_viewer::ImageViewerView;
 use crate::markdown_viewer::MarkdownViewerView;
 use crate::sidebar_files::FilesSidebarView;
@@ -2034,7 +2035,17 @@ impl WorkspaceView {
         let matching_tabs: Vec<(TabId, bool)> = self
             .open_files
             .iter()
-            .filter(|(_, entry)| changed_paths.contains(&entry.path))
+            .filter(|(_, entry)| {
+                if !changed_paths.contains(&entry.path) {
+                    return false;
+                }
+                let is_dirty = match &entry.viewer {
+                    FileViewerEntity::Markdown(v) => v.read(cx).is_dirty(),
+                    FileViewerEntity::Code(v) => v.read(cx).is_dirty(),
+                    FileViewerEntity::Image(_) => false,
+                };
+                !is_dirty
+            })
             .map(|(tab_id, entry)| (*tab_id, entry.loaded_full))
             .collect();
 
@@ -2255,6 +2266,9 @@ impl WorkspaceView {
         };
 
         let mut tab_state = FileTabState::from_request(&req, kind);
+        if agyer_core::fs_guard::is_protected_agy_internal_path(&path, self.home_dir.as_deref()) {
+            tab_state.display_name = format!("{} (只读)", tab_state.display_name);
+        }
         tab_state.last_modified_unix_secs = meta.modified_unix_secs;
         tab_state.truncated_preview = preview_only;
         tab_state.total_size_bytes = meta.size_bytes;
@@ -2266,6 +2280,14 @@ impl WorkspaceView {
             Arc::new(move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.reload_open_file_tab(tab_id, load_full, window, cx);
+                });
+            })
+        };
+        let make_save_cb = || -> ViewerSaveCallback {
+            let weak = weak_self.clone();
+            Arc::new(move |content, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.save_open_file_tab(tab_id, content, window, cx);
                 });
             })
         };
@@ -2312,6 +2334,7 @@ impl WorkspaceView {
                     v.set_on_open_url(open_url_cb);
                     v.set_on_reload(make_reload_cb(false));
                     v.set_on_load_full(make_reload_cb(true));
+                    v.set_on_save(make_save_cb());
                     v
                 });
                 (FileViewerEntity::Markdown(md_view.clone()), md_view.into())
@@ -2332,6 +2355,7 @@ impl WorkspaceView {
                     v.set_on_open_url(open_url_cb);
                     v.set_on_reload(make_reload_cb(false));
                     v.set_on_load_full(make_reload_cb(true));
+                    v.set_on_save(make_save_cb());
                     v
                 });
                 (FileViewerEntity::Markdown(md_view.clone()), md_view.into())
@@ -2340,9 +2364,11 @@ impl WorkspaceView {
                 let code_view = cx.new(|cx| {
                     let mut v = CodeViewerView::new(path.clone(), palette, cx);
                     v.set_font_config(font_family, font_size, line_height, cx);
+                    v.set_home_dir(home_dir);
                     v.jump_to_line(req.line_start, req.line_end, cx);
                     v.set_on_reload(make_reload_cb(false));
                     v.set_on_load_full(make_reload_cb(true));
+                    v.set_on_save(make_save_cb());
                     v
                 });
                 (FileViewerEntity::Code(code_view.clone()), code_view.into())
@@ -3371,6 +3397,130 @@ impl WorkspaceView {
     ) {
         self.tab_container
             .update(cx, |tc, cx| tc.find_in_active_tab(cx));
+    }
+
+    fn on_save_active_file(
+        &mut self,
+        _: &SaveActiveFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_id = self.tab_container.read(cx).active_tab_id();
+        let Some(entry) = self.open_files.get(&active_id) else {
+            return;
+        };
+        match &entry.viewer {
+            FileViewerEntity::Markdown(v) => {
+                let v = v.clone();
+                v.update(cx, |view, cx| view.trigger_save(window, cx));
+            }
+            FileViewerEntity::Code(v) => {
+                let v = v.clone();
+                v.update(cx, |view, cx| view.trigger_save(window, cx));
+            }
+            FileViewerEntity::Image(_) => {}
+        }
+    }
+
+    fn save_open_file_tab(
+        &mut self,
+        tab_id: TabId,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.open_files.get(&tab_id) else {
+            return;
+        };
+        let path = entry.path.clone();
+        let generation = self.host_generation;
+        let backend = self.backend.clone();
+        let tokio = self.tokio_handle(cx);
+        let bytes = content.as_bytes().to_vec();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let path_for_write = path.clone();
+            let res = tokio
+                .spawn(async move { backend.write_file_bytes(&path_for_write, &bytes).await })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.host_generation != generation {
+                    return;
+                }
+                match res {
+                    Ok(Ok(meta)) => {
+                        view.file_cache.invalidate(&path);
+                        if let Some(entry) = view.open_files.get_mut(&tab_id) {
+                            entry.last_modified_unix_secs = meta.modified_unix_secs;
+                            entry.last_size_bytes = meta.size_bytes;
+                            let size = meta.size_bytes;
+                            match &entry.viewer {
+                                FileViewerEntity::Markdown(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |md, cx| md.mark_saved(content, size, cx));
+                                }
+                                FileViewerEntity::Code(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |code, cx| code.mark_saved(content, size, cx));
+                                }
+                                FileViewerEntity::Image(_) => {}
+                            }
+                        }
+                        view.show_toast("已保存", false, window, cx);
+                    }
+                    Ok(Err(BackendError::SshDisconnected(msg))) => {
+                        if let Some(entry) = view.open_files.get(&tab_id) {
+                            match &entry.viewer {
+                                FileViewerEntity::Markdown(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |md, cx| md.mark_save_failed(cx));
+                                }
+                                FileViewerEntity::Code(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |code, cx| code.mark_save_failed(cx));
+                                }
+                                FileViewerEntity::Image(_) => {}
+                            }
+                        }
+                        view.mark_ssh_disconnected(msg, cx);
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(entry) = view.open_files.get(&tab_id) {
+                            match &entry.viewer {
+                                FileViewerEntity::Markdown(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |md, cx| md.mark_save_failed(cx));
+                                }
+                                FileViewerEntity::Code(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |code, cx| code.mark_save_failed(cx));
+                                }
+                                FileViewerEntity::Image(_) => {}
+                            }
+                        }
+                        view.show_toast(format!("保存失败: {err}"), true, window, cx);
+                    }
+                    Err(e) => {
+                        if let Some(entry) = view.open_files.get(&tab_id) {
+                            match &entry.viewer {
+                                FileViewerEntity::Markdown(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |md, cx| md.mark_save_failed(cx));
+                                }
+                                FileViewerEntity::Code(v) => {
+                                    let v = v.clone();
+                                    v.update(cx, |code, cx| code.mark_save_failed(cx));
+                                }
+                                FileViewerEntity::Image(_) => {}
+                            }
+                        }
+                        view.show_toast(format!("保存任务异常: {e}"), true, window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_clear_terminal(
@@ -5199,6 +5349,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_new_manual_terminal))
             .on_action(cx.listener(Self::on_focus_session_search))
             .on_action(cx.listener(Self::on_find_in_active_view))
+            .on_action(cx.listener(Self::on_save_active_file))
             .on_action(cx.listener(Self::on_clear_terminal))
             .on_action(cx.listener(Self::on_open_preferences))
             .on_action(cx.listener(Self::on_clipboard_single_line_join))

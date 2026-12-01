@@ -5,18 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agyer_core::backend::HostBackend;
-use agyer_core::fs_guard::FileContent;
+use agyer_core::fs_guard::{is_protected_agy_internal_path, FileContent};
 use agyer_core::hyperlink::{
     parse_osc8_uri, resolve_file_path, split_path_and_location, HyperlinkTarget,
 };
 use gpui::{
-    div, img, px, rgb, rgba, uniform_list, AnyElement, App, ClipboardItem, Context, CursorStyle,
-    FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement,
-    InteractiveText, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton,
-    ObjectFit, ParentElement, Render, RenderImage, ScrollHandle, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledImage, StyledText, Timer,
-    UnderlineStyle, UniformListScrollHandle, Window,
+    div, img, px, rgb, rgba, uniform_list, AnyElement, App, AppContext, ClipboardItem, Context,
+    CursorStyle,
+    Entity, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, InteractiveText, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior,
+    MouseButton, ObjectFit, ParentElement, Render, RenderImage, ScrollHandle, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledImage, StyledText,
+    Subscription, Timer, UnderlineStyle, UniformListScrollHandle, Window,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use pulldown_cmark::{
     Alignment as CmarkAlignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options,
     Parser, Tag, TagEnd,
@@ -24,12 +26,12 @@ use pulldown_cmark::{
 
 use crate::app_types::{
     AppGlobals, FindInActiveView, MarkdownViewMode, OpenFileCallback, OpenFileRequest,
-    OpenUrlCallback, TokioRuntimeGlobal,
+    OpenUrlCallback, SaveActiveFile, TokioRuntimeGlobal,
 };
 use crate::code_viewer::{
     build_line_highlights, find_search_matches, format_byte_size, format_truncation_banner_message,
     highlight_code_lines, split_lines_lossless, HighlightedLine, SearchMatch,
-    ViewerActionCallback,
+    ViewerActionCallback, ViewerSaveCallback,
 };
 use crate::image_viewer::{decode_image_bytes, split_path_breadcrumb, SvgRasterizer};
 use crate::theme::ThemePalette;
@@ -224,6 +226,13 @@ struct ParsedMarkdownData {
 pub struct MarkdownViewerView {
     path: String,
     source: String,
+    saved_source: String,
+    is_dirty: bool,
+    saving: bool,
+    editor_state: Option<Entity<InputState>>,
+    editor_subscription: Option<Subscription>,
+    editor_needs_sync: bool,
+    suppress_editor_change: bool,
     source_lines: Arc<Vec<String>>,
     parsed_blocks: Arc<Vec<MdBlock>>,
     code_highlights: Arc<HashMap<usize, Vec<HighlightedLine>>>,
@@ -261,6 +270,7 @@ pub struct MarkdownViewerView {
     on_open_url: Option<OpenUrlCallback>,
     on_reload: Option<ViewerActionCallback>,
     on_load_full: Option<ViewerActionCallback>,
+    on_save: Option<ViewerSaveCallback>,
 }
 
 impl MarkdownViewerView {
@@ -286,6 +296,13 @@ impl MarkdownViewerView {
         Self {
             path: path.into(),
             source: String::new(),
+            saved_source: String::new(),
+            is_dirty: false,
+            saving: false,
+            editor_state: None,
+            editor_subscription: None,
+            editor_needs_sync: false,
+            suppress_editor_change: false,
             source_lines: Arc::new(Vec::new()),
             parsed_blocks: Arc::new(Vec::new()),
             code_highlights: Arc::new(HashMap::new()),
@@ -323,6 +340,7 @@ impl MarkdownViewerView {
             on_open_url: None,
             on_reload: None,
             on_load_full: None,
+            on_save: None,
         }
     }
 
@@ -406,7 +424,11 @@ impl MarkdownViewerView {
             self.loaded_path = Some(self.path.clone());
         }
         self.has_loaded_once = true;
+        self.saved_source = text.clone();
         self.source = text;
+        self.is_dirty = false;
+        self.saving = false;
+        self.editor_needs_sync = true;
         self.source_lines = Arc::new(split_lines_lossless(&self.source));
         self.total_size_bytes = file.total_size_bytes;
         self.truncated = file.truncated;
@@ -510,6 +532,112 @@ impl MarkdownViewerView {
 
     pub fn set_on_load_full(&mut self, cb: ViewerActionCallback) {
         self.on_load_full = Some(cb);
+    }
+
+    pub fn set_on_save(&mut self, cb: ViewerSaveCallback) {
+        self.on_save = Some(cb);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.is_dirty
+    }
+
+    pub fn is_read_only_internal(&self) -> bool {
+        is_protected_agy_internal_path(&self.path, self.home_dir.as_deref())
+    }
+
+    pub fn can_edit(&self) -> bool {
+        matches!(self.load_state, MdLoadState::Ready)
+            && !self.truncated
+            && !self.is_read_only_internal()
+    }
+
+    pub fn trigger_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit() || self.saving {
+            return;
+        }
+        if let Some(cb) = self.on_save.clone() {
+            self.saving = true;
+            let content = self.source.clone();
+            cx.notify();
+            cb(content, window, cx);
+        }
+    }
+
+    pub fn mark_saved(
+        &mut self,
+        saved_text: String,
+        total_size_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        self.saved_source = saved_text;
+        self.total_size_bytes = total_size_bytes;
+        self.loaded_bytes = total_size_bytes;
+        self.is_dirty = self.source != self.saved_source;
+        cx.notify();
+    }
+
+    pub fn mark_save_failed(&mut self, cx: &mut Context<Self>) {
+        self.saving = false;
+        cx.notify();
+    }
+
+    fn ensure_editor_synced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.load_state, MdLoadState::Ready) || self.truncated {
+            return;
+        }
+        if self.editor_state.is_none() {
+            let state = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .code_editor("plain")
+                    .line_number(true)
+                    .soft_wrap(true)
+            });
+            let sub = cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.handle_editor_change(&state, cx);
+                }
+            });
+            self.editor_state = Some(state);
+            self.editor_subscription = Some(sub);
+            self.editor_needs_sync = true;
+        }
+        if self.editor_needs_sync {
+            self.editor_needs_sync = false;
+            if let Some(state) = self.editor_state.clone() {
+                let text = self.source.clone();
+                self.suppress_editor_change = true;
+                state.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                });
+                self.suppress_editor_change = false;
+            }
+        }
+    }
+
+    fn handle_editor_change(&mut self, state: &Entity<InputState>, cx: &mut Context<Self>) {
+        if self.suppress_editor_change || !self.can_edit() {
+            return;
+        }
+        let next = state.read(cx).value().to_string();
+        if next == self.source {
+            return;
+        }
+        self.source = next;
+        self.source_lines = Arc::new(split_lines_lossless(&self.source));
+        self.is_dirty = self.source != self.saved_source;
+        if !self.search_query.is_empty() {
+            self.search_matches = find_search_matches(&self.source_lines, &self.search_query);
+            if self.search_matches.is_empty() {
+                self.active_match_idx = None;
+            } else {
+                let prev = self.active_match_idx.unwrap_or(0);
+                self.active_match_idx = Some(prev.min(self.search_matches.len() - 1));
+            }
+        }
+        self.schedule_parse_and_highlight(cx);
+        cx.notify();
     }
 
     fn open_search_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -897,6 +1025,34 @@ impl MarkdownViewerView {
                 .child(file_name),
         );
 
+        if self.is_read_only_internal() {
+            left = left.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.surface_bg)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .flex_shrink_0()
+                    .child("(只读)"),
+            );
+        } else if self.is_dirty {
+            left = left.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.warning_bg)
+                    .text_xs()
+                    .text_color(palette.warning_fg)
+                    .flex_shrink_0()
+                    .child("● 未保存"),
+            );
+        }
+
         if let Some(badge) = line_badge {
             left = left.child(
                 div()
@@ -936,8 +1092,11 @@ impl MarkdownViewerView {
 
         let search_active = self.search_open;
         let reload_cb = self.on_reload.clone();
+        let can_edit = self.can_edit();
+        let is_dirty = self.is_dirty;
+        let is_saving = self.saving;
 
-        let right = div()
+        let mut right = div()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -947,7 +1106,45 @@ impl MarkdownViewerView {
                     .text_xs()
                     .text_color(palette.text_muted)
                     .child(format_byte_size(self.total_size_bytes)),
-            )
+            );
+
+        if can_edit {
+            right = right.child(
+                div()
+                    .id("md-save-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if is_dirty {
+                        palette.accent_soft_bg
+                    } else {
+                        palette.surface_bg
+                    })
+                    .hover(move |s| s.bg(palette.surface_hover_bg))
+                    .border_1()
+                    .border_color(if is_dirty {
+                        palette.accent
+                    } else {
+                        palette.border_subtle
+                    })
+                    .cursor(CursorStyle::PointingHand)
+                    .text_xs()
+                    .text_color(if is_dirty {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.trigger_save(window, cx);
+                        }),
+                    )
+                    .child(if is_saving { "保存中..." } else { "保存" }),
+            );
+        }
+
+        let right = right
             .child(segmented)
             .child(
                 div()
@@ -1254,6 +1451,29 @@ impl MarkdownViewerView {
 
     fn render_source_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
+        if !self.truncated {
+            if let Some(editor) = &self.editor_state {
+                let read_only = !self.can_edit();
+                return div()
+                    .flex_1()
+                    .size_full()
+                    .min_h(px(0.0))
+                    .bg(palette.window_bg)
+                    .font_family(self.mono_font_family.clone())
+                    .text_size(px(self.font_size))
+                    .text_color(palette.text_primary)
+                    .child(
+                        Input::new(editor)
+                            .disabled(read_only)
+                            .h_full()
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false),
+                    )
+                    .into_any_element();
+            }
+        }
+
         let line_count = self.source_lines.len();
         if line_count == 0 {
             return div()
@@ -2221,6 +2441,8 @@ impl Focusable for MarkdownViewerView {
 
 impl Render for MarkdownViewerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_editor_synced(window, cx);
+
         if self.pending_focus_search {
             self.pending_focus_search = false;
             window.focus(&self.search_focus_handle);
@@ -2231,6 +2453,9 @@ impl Render for MarkdownViewerView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &FindInActiveView, window, cx| {
                 this.open_search_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveActiveFile, window, cx| {
+                this.trigger_save(window, cx);
             }))
             .size_full()
             .flex()

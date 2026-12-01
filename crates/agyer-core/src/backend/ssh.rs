@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use portable_pty::CommandBuilder;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::agy_cli::{
@@ -15,8 +16,8 @@ use crate::backend::pty::spawn_pty_command;
 use crate::backend::{BackendError, ConnectionStatus, HostBackend, HostId, PtyHandle, Result};
 use crate::config::AppConfig;
 use crate::fs_guard::{
-    inspect_sample, is_ignored_dir_name, mime_hint_for_path, sort_dir_entries,
-    truncate_dir_entries, DirEntry, DirListing, FileContent, FileKind, FileMeta,
+    inspect_sample, is_ignored_dir_name, is_protected_agy_internal_path, mime_hint_for_path,
+    sort_dir_entries, truncate_dir_entries, DirEntry, DirListing, FileContent, FileKind, FileMeta,
     DEFAULT_MAX_DIR_ENTRIES, SAMPLE_BYTES_LEN,
 };
 use crate::session_db::{
@@ -36,6 +37,7 @@ const LIST_V1_PREFIX: &[u8] = b"AGYER_LIST_V1\0";
 const LS_V1_PREFIX: &[u8] = b"AGYER_LS_V1\n";
 const STAT_V1_PREFIX: &str = "AGYER_STAT_V1 ";
 const READ_V1_PREFIX: &str = "AGYER_READ_V1 ";
+const DETECT_AGY_V1_PREFIX: &str = "AGYER_BIN_V1:";
 
 /// Remote SSH backend backed by system OpenSSH ControlMaster multiplexing (GEMINI.md §4.3).
 #[derive(Debug, Clone)]
@@ -45,6 +47,7 @@ pub struct SshBackend {
     config: AppConfig,
     status: Arc<RwLock<ConnectionStatus>>,
     cached_home: Arc<RwLock<Option<String>>>,
+    cached_agy_bin: Arc<RwLock<Option<String>>>,
 }
 
 impl SshBackend {
@@ -56,6 +59,7 @@ impl SshBackend {
             config,
             status: Arc::new(RwLock::new(ConnectionStatus::Disconnected(None))),
             cached_home: Arc::new(RwLock::new(None)),
+            cached_agy_bin: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -104,22 +108,103 @@ impl SshBackend {
         Ok(output)
     }
 
+    async fn exec_remote_with_stdin(
+        &self,
+        remote_cmd: &str,
+        stdin_bytes: &[u8],
+    ) -> Result<std::process::Output> {
+        ensure_ssh_control_dir()?;
+        let args = build_multiplexed_exec_args(&self.target, &self.config.ssh, remote_cmd);
+        let mut child = Command::new(Self::ssh_binary())
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_bytes).await?;
+            stdin.shutdown().await?;
+        }
+
+        let output = child.wait_with_output().await?;
+        if output.status.success() {
+            self.set_status(ConnectionStatus::Connected);
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if is_ssh_disconnect_error(output.status.code(), &stderr) {
+                self.set_status(ConnectionStatus::Disconnected(Some(stderr)));
+            }
+        }
+        Ok(output)
+    }
+
+    async fn detect_remote_agy_bin(&self) -> Option<String> {
+        let cmd = build_remote_detect_agy_command();
+        let output = self.exec_remote_raw(cmd).await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let detected = parse_remote_detect_agy_output(&output.stdout)?;
+        if let Ok(mut guard) = self.cached_agy_bin.write() {
+            *guard = Some(detected.clone());
+        }
+        Some(detected)
+    }
+
     async fn run_remote_agy(&self, args: &[String]) -> Result<String> {
-        let agy_bin = self.config.agy_binary_for(&self.host_id).to_string();
-        let remote_cmd = build_remote_agy_command(&agy_bin, args);
+        let configured = self.config.agy_binary_for(&self.host_id).trim().to_string();
+        let is_default_bare = configured.is_empty() || configured == "agy";
+
+        let initial_bin = if is_default_bare {
+            self.cached_agy_bin
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "agy".to_string())
+        } else {
+            configured
+        };
+
+        let remote_cmd = build_remote_agy_command(&initial_bin, args);
         let output = self.exec_remote_raw(&remote_cmd).await?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(map_ssh_agy_error(
+        let first_err = map_ssh_agy_error(
             &self.host_id.display_label(),
             &self.target,
-            &agy_bin,
+            &initial_bin,
             remote_cmd,
             output.status.code(),
             &stderr,
-        ))
+        );
+
+        // If default `agy` was not found in non-interactive SSH PATH, run a single read-only
+        // probe for common install paths / remote login shell PATH, cache it, and retry once.
+        if is_default_bare && matches!(first_err, BackendError::AgyNotFound { .. }) {
+            if let Some(detected_bin) = self.detect_remote_agy_bin().await {
+                if detected_bin != initial_bin {
+                    let retry_cmd = build_remote_agy_command(&detected_bin, args);
+                    let retry_out = self.exec_remote_raw(&retry_cmd).await?;
+                    if retry_out.status.success() {
+                        return Ok(String::from_utf8_lossy(&retry_out.stdout).into_owned());
+                    }
+                    let retry_stderr = String::from_utf8_lossy(&retry_out.stderr).trim().to_string();
+                    return Err(map_ssh_agy_error(
+                        &self.host_id.display_label(),
+                        &self.target,
+                        &detected_bin,
+                        retry_cmd,
+                        retry_out.status.code(),
+                        &retry_stderr,
+                    ));
+                }
+            }
+        }
+
+        Err(first_err)
     }
 
     async fn spawn_ssh_pty_inner(
@@ -324,6 +409,28 @@ impl HostBackend for SshBackend {
         parse_remote_read_output(path, &output.stdout, max_bytes)
     }
 
+    async fn write_file_bytes(&self, path: &str, bytes: &[u8]) -> Result<FileMeta> {
+        let home_opt = self.cached_home.read().ok().and_then(|g| g.clone());
+        if is_protected_agy_internal_path(path, home_opt.as_deref()) {
+            return Err(BackendError::PermissionDenied(format!(
+                "禁止直接写入远端 agy 内部目录文件（仅限只读浏览）: {path}"
+            )));
+        }
+
+        let remote_cmd = build_remote_write_file_command(path);
+        let output = self.exec_remote_with_stdin(&remote_cmd, bytes).await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(map_ssh_fs_error(
+                path,
+                remote_cmd,
+                output.status.code(),
+                &stderr,
+            ));
+        }
+        self.stat_file(path).await
+    }
+
     async fn spawn_handshake_pty(&self, cols: u16, rows: u16) -> Result<PtyHandle> {
         self.set_status(ConnectionStatus::Connecting);
         self.spawn_ssh_pty_inner(None, cols, rows).await
@@ -360,6 +467,39 @@ pub fn build_remote_agy_command(agy_bin: &str, args: &[String]) -> String {
         parts.push(shell_escape(arg));
     }
     parts.join(" ")
+}
+
+/// Builds a strictly read-only remote command to locate `agy` when it is not in the
+/// minimal non-interactive SSH `PATH` (checks standard user install locations and login shell).
+pub fn build_remote_detect_agy_command() -> &'static str {
+    concat!(
+        "for p in ",
+        "\"$HOME/.local/bin/agy\" ",
+        "\"$HOME/.gemini/antigravity-cli/bin/agy\" ",
+        "\"/usr/local/bin/agy\" ",
+        "\"/opt/homebrew/bin/agy\"; do ",
+        "if [ -x \"$p\" ] && [ ! -d \"$p\" ]; then printf 'AGYER_BIN_V1:%s\\n' \"$p\"; exit 0; fi; ",
+        "done; ",
+        "p=$(command -v agy 2>/dev/null || true); ",
+        "if [ -n \"$p\" ] && [ -x \"$p\" ]; then printf 'AGYER_BIN_V1:%s\\n' \"$p\"; exit 0; fi; ",
+        "sh_bin=\"${SHELL:-/bin/sh}\"; ",
+        "p=$(\"$sh_bin\" -lc 'command -v agy' 2>/dev/null | tail -n 1 || true); ",
+        "if [ -n \"$p\" ] && [ -x \"$p\" ]; then printf 'AGYER_BIN_V1:%s\\n' \"$p\"; exit 0; fi; ",
+        "exit 1"
+    )
+}
+
+pub fn parse_remote_detect_agy_output(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines().rev() {
+        if let Some(rest) = line.trim().strip_prefix(DETECT_AGY_V1_PREFIX) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Builds a POSIX-safe read-only remote directory listing command.
@@ -438,6 +578,19 @@ pub fn build_remote_stat_command(path: &str) -> String {
 }
 
 /// Builds a single-RTT remote file read command (full or head-limited to `max_bytes`), binary-safe.
+pub fn build_remote_write_file_command(path: &str) -> String {
+    let escaped = shell_escape_remote_path(path);
+    format!(
+        "target={escaped}; \
+         case \"$target\" in \
+           \"$HOME/.gemini/antigravity-cli\"|\"$HOME/.gemini/antigravity-cli/\"*|*\"/.gemini/antigravity-cli\"|*\"/.gemini/antigravity-cli/\"*) \
+             echo 'refusing to write agy internal file' >&2; exit {EXIT_PERMISSION_DENIED} ;; \
+         esac; \
+         if [ -d \"$target\" ]; then echo 'target is a directory' >&2; exit {EXIT_INVALID_PATH}; fi; \
+         cat > \"$target\""
+    )
+}
+
 pub fn build_remote_read_command(path: &str, max_bytes: Option<u64>) -> String {
     let escaped = shell_escape_remote_path(path);
     let lim_arg = match max_bytes {
@@ -1064,5 +1217,40 @@ mod tests {
         assert_eq!(missing_out.status.code(), Some(EXIT_NOT_FOUND));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_detect_agy_parses_prefixed_output_and_finds_home_local_bin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            parse_remote_detect_agy_output(b"banner line\nAGYER_BIN_V1:/home/alice/.local/bin/agy\n"),
+            Some("/home/alice/.local/bin/agy".to_string())
+        );
+        assert_eq!(parse_remote_detect_agy_output(b"no marker\n"), None);
+
+        let fake_home = std::env::temp_dir().join(format!(
+            "agyer-ssh-detect-home-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let local_bin = fake_home.join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let fake_agy = local_bin.join("agy");
+        std::fs::write(&fake_agy, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = std::process::Command::new("/bin/sh")
+            .env("HOME", &fake_home)
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", build_remote_detect_agy_command()])
+            .output()
+            .expect("run detect command");
+        assert!(out.status.success());
+        assert_eq!(
+            parse_remote_detect_agy_output(&out.stdout),
+            Some(fake_agy.to_string_lossy().into_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }

@@ -2,24 +2,29 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use agyer_core::fs_guard::{mime_hint_for_path, FileContent, FileMeta};
+use agyer_core::fs_guard::{
+    is_protected_agy_internal_path, mime_hint_for_path, FileContent, FileMeta,
+};
 use gpui::{
-    div, px, rgb, rgba, uniform_list, AnyElement, App, Context, CursorStyle, FocusHandle,
+    div, px, rgb, rgba, uniform_list, AnyElement, App, AppContext, Context, CursorStyle, Entity,
+    FocusHandle,
     Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, ParentElement, Render, Rgba,
-    ScrollStrategy, SharedString, Styled, StyledText, UnderlineStyle, UniformListScrollHandle,
-    Window,
+    ScrollStrategy, SharedString, Styled, StyledText, Subscription, UnderlineStyle,
+    UniformListScrollHandle, Window,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle as SyntectFontStyle, Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-use crate::app_types::{AppGlobals, FindInActiveView, TokioRuntimeGlobal};
+use crate::app_types::{AppGlobals, FindInActiveView, SaveActiveFile, TokioRuntimeGlobal};
 use crate::image_viewer::split_path_breadcrumb;
 use crate::theme::ThemePalette;
 
 pub type ViewerActionCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+pub type ViewerSaveCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 
 /// Maximum single-line byte length fed into `syntect` to avoid pathological regex backtracking
 /// on minified single-line bundles.
@@ -152,11 +157,21 @@ pub struct CodeViewerView {
     font_size: f32,
     line_height_multiplier: f32,
     palette: ThemePalette,
+    home_dir: Option<String>,
+    editing: bool,
+    saved_content: String,
+    is_dirty: bool,
+    saving: bool,
+    editor_state: Option<Entity<InputState>>,
+    editor_subscription: Option<Subscription>,
+    editor_needs_sync: bool,
+    suppress_editor_change: bool,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     search_focus_handle: FocusHandle,
     on_reload: Option<ViewerActionCallback>,
     on_load_full: Option<ViewerActionCallback>,
+    on_save: Option<ViewerSaveCallback>,
 }
 
 impl CodeViewerView {
@@ -199,11 +214,21 @@ impl CodeViewerView {
             font_size,
             line_height_multiplier,
             palette,
+            home_dir: dirs::home_dir().and_then(|p| p.to_str().map(str::to_string)),
+            editing: false,
+            saved_content: String::new(),
+            is_dirty: false,
+            saving: false,
+            editor_state: None,
+            editor_subscription: None,
+            editor_needs_sync: false,
+            suppress_editor_change: false,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             search_focus_handle: cx.focus_handle(),
             on_reload: None,
             on_load_full: None,
+            on_save: None,
         }
     }
 
@@ -279,6 +304,10 @@ impl CodeViewerView {
         };
         self.detected_language = detect_language_label(&self.path);
         self.lines = Arc::new(lines);
+        self.saved_content = text.clone();
+        self.is_dirty = false;
+        self.saving = false;
+        self.editor_needs_sync = true;
         self.payload = CodeViewerPayload::Text {
             content: text,
             total_size_bytes: file.total_size_bytes,
@@ -374,6 +403,134 @@ impl CodeViewerView {
 
     pub fn set_on_load_full(&mut self, cb: ViewerActionCallback) {
         self.on_load_full = Some(cb);
+    }
+
+    pub fn set_on_save(&mut self, cb: ViewerSaveCallback) {
+        self.on_save = Some(cb);
+    }
+
+    pub fn set_home_dir(&mut self, home_dir: Option<String>) {
+        self.home_dir = home_dir;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.is_dirty
+    }
+
+    pub fn is_read_only_internal(&self) -> bool {
+        is_protected_agy_internal_path(&self.path, self.home_dir.as_deref())
+    }
+
+    pub fn can_edit(&self) -> bool {
+        matches!(self.payload, CodeViewerPayload::Text { truncated: false, .. })
+            && !self.is_read_only_internal()
+    }
+
+    pub fn toggle_editing(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.payload, CodeViewerPayload::Text { truncated: false, .. }) {
+            return;
+        }
+        self.editing = !self.editing;
+        if self.editing {
+            self.editor_needs_sync = true;
+        } else {
+            self.schedule_highlight(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit() || self.saving {
+            return;
+        }
+        let content = match &self.payload {
+            CodeViewerPayload::Text { content, .. } => content.clone(),
+            _ => return,
+        };
+        if let Some(cb) = self.on_save.clone() {
+            self.saving = true;
+            cx.notify();
+            cb(content, window, cx);
+        }
+    }
+
+    pub fn mark_saved(
+        &mut self,
+        saved_text: String,
+        total_size_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        self.saved_content = saved_text;
+        if let CodeViewerPayload::Text {
+            content,
+            total_size_bytes: total,
+            ..
+        } = &mut self.payload
+        {
+            *total = total_size_bytes;
+            self.loaded_bytes = total_size_bytes;
+            self.is_dirty = *content != self.saved_content;
+        } else {
+            self.is_dirty = false;
+        }
+        cx.notify();
+    }
+
+    pub fn mark_save_failed(&mut self, cx: &mut Context<Self>) {
+        self.saving = false;
+        cx.notify();
+    }
+
+    fn ensure_editor_synced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing || !matches!(self.payload, CodeViewerPayload::Text { truncated: false, .. }) {
+            return;
+        }
+        if self.editor_state.is_none() {
+            let state = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .code_editor("plain")
+                    .line_number(true)
+                    .soft_wrap(false)
+            });
+            let sub = cx.subscribe(&state, |this, state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.handle_editor_change(&state, cx);
+                }
+            });
+            self.editor_state = Some(state);
+            self.editor_subscription = Some(sub);
+            self.editor_needs_sync = true;
+        }
+        if self.editor_needs_sync {
+            self.editor_needs_sync = false;
+            if let (Some(state), CodeViewerPayload::Text { content, .. }) =
+                (self.editor_state.clone(), &self.payload)
+            {
+                let text = content.clone();
+                self.suppress_editor_change = true;
+                state.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                });
+                self.suppress_editor_change = false;
+            }
+        }
+    }
+
+    fn handle_editor_change(&mut self, state: &Entity<InputState>, cx: &mut Context<Self>) {
+        if self.suppress_editor_change || !self.can_edit() {
+            return;
+        }
+        let next = state.read(cx).value().to_string();
+        if let CodeViewerPayload::Text { content, .. } = &mut self.payload {
+            if *content == next {
+                return;
+            }
+            *content = next;
+            self.lines = Arc::new(split_lines_lossless(content));
+            self.is_dirty = *content != self.saved_content;
+            cx.notify();
+        }
     }
 
     pub fn toggle_search(&mut self, cx: &mut Context<Self>) {
@@ -628,6 +785,33 @@ impl CodeViewerView {
                 .flex_shrink_0()
                 .child(file_name),
         );
+        if self.is_read_only_internal() {
+            left = left.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.surface_bg)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .flex_shrink_0()
+                    .child("(只读)"),
+            );
+        } else if self.is_dirty {
+            left = left.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.warning_bg)
+                    .text_xs()
+                    .text_color(palette.warning_fg)
+                    .flex_shrink_0()
+                    .child("● 未保存"),
+            );
+        }
         if let Some(badge) = line_badge {
             left = left.child(
                 div()
@@ -679,6 +863,91 @@ impl CodeViewerView {
                             .text_color(palette.text_muted)
                             .child(format_byte_size(*total_size_bytes)),
                     );
+
+                let is_full_text = matches!(self.payload, CodeViewerPayload::Text { truncated: false, .. });
+                if is_full_text {
+                    let is_editing = self.editing;
+                    let can_edit = self.can_edit();
+                    let is_dirty = self.is_dirty;
+                    let is_saving = self.saving;
+                    let toggle_label = if can_edit {
+                        if is_editing { "完成" } else { "编辑" }
+                    } else if is_editing {
+                        "退出选中"
+                    } else {
+                        "选中复制"
+                    };
+
+                    right = right.child(
+                        div()
+                            .id("code-edit-toggle-btn")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if is_editing {
+                                palette.accent_soft_bg
+                            } else {
+                                palette.surface_bg
+                            })
+                            .hover(move |s| s.bg(palette.surface_hover_bg))
+                            .border_1()
+                            .border_color(if is_editing {
+                                palette.accent
+                            } else {
+                                palette.border_subtle
+                            })
+                            .cursor(CursorStyle::PointingHand)
+                            .text_xs()
+                            .text_color(if is_editing {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_editing(cx);
+                                }),
+                            )
+                            .child(toggle_label),
+                    );
+
+                    if can_edit && (is_editing || is_dirty) {
+                        right = right.child(
+                            div()
+                                .id("code-save-btn")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if is_dirty {
+                                    palette.accent_soft_bg
+                                } else {
+                                    palette.surface_bg
+                                })
+                                .hover(move |s| s.bg(palette.surface_hover_bg))
+                                .border_1()
+                                .border_color(if is_dirty {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                })
+                                .cursor(CursorStyle::PointingHand)
+                                .text_xs()
+                                .text_color(if is_dirty {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.trigger_save(window, cx);
+                                    }),
+                                )
+                                .child(if is_saving { "保存中..." } else { "保存" }),
+                        );
+                    }
+                }
             }
             CodeViewerPayload::Binary(meta) => {
                 right = right.child(
@@ -1175,6 +1444,8 @@ impl Focusable for CodeViewerView {
 
 impl Render for CodeViewerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_editor_synced(window, cx);
+
         if self.pending_focus_search {
             self.pending_focus_search = false;
             window.focus(&self.search_focus_handle);
@@ -1185,6 +1456,9 @@ impl Render for CodeViewerView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &FindInActiveView, window, cx| {
                 this.open_search_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveActiveFile, window, cx| {
+                this.trigger_save(window, cx);
             }))
             .size_full()
             .flex()
@@ -1229,8 +1503,34 @@ impl Render for CodeViewerView {
                         ),
                 );
             }
-            CodeViewerPayload::Text { .. } => {
-                root = root.child(self.render_code_list(cx));
+            CodeViewerPayload::Text { truncated, .. } => {
+                if self.editing && !*truncated {
+                    if let Some(editor) = &self.editor_state {
+                        let read_only = !self.can_edit();
+                        root = root.child(
+                            div()
+                                .flex_1()
+                                .size_full()
+                                .min_h(px(0.0))
+                                .bg(self.palette.window_bg)
+                                .font_family(self.mono_font_family.clone())
+                                .text_size(px(self.font_size))
+                                .text_color(self.palette.text_primary)
+                                .child(
+                                    Input::new(editor)
+                                        .disabled(read_only)
+                                        .h_full()
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false),
+                                ),
+                        );
+                    } else {
+                        root = root.child(self.render_code_list(cx));
+                    }
+                } else {
+                    root = root.child(self.render_code_list(cx));
+                }
             }
             CodeViewerPayload::Binary(meta) => {
                 root = root.child(self.render_binary_card(meta));
