@@ -1,0 +1,29 @@
+[package]
+name = "agyer-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agyer"
+path = "src/main.rs"
+
+[dependencies]
+agyer-core = { workspace = true }
+gpui = { workspace = true }
+gpui-component = { workspace = true }
+alacritty_terminal = { workspace = true }
+portable-pty = { workspace = true }
+syntect = { workspace = true }
+pulldown-cmark = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+lru = { workspace = true }
+dirs = { workspace = true }
+uuid = { workspace = true }

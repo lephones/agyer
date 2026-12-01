@@ -1,0 +1,27 @@
+# Rust / Cargo build outputs
+/target
+**/*.rs.bk
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Packaging & distribution artifacts
+dist/
+*.app
+*.dmg
+*.pkg
+
+# IDE / Editor files
+.idea/
+.vscode/
+.workbuddy/
+*.swp
+*.swo
+*~
+
+# Local logs / temporary test state
+*.log
+.env

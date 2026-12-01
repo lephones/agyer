@@ -1,0 +1,24 @@
+[package]
+name = "agyer-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# STRICT RULE: ZERO GPUI OR UI FRAMEWORK DEPENDENCIES ALLOWED IN THIS CRATE.
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+notify = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+portable-pty = { workspace = true }
+libc = { workspace = true }
+lru = { workspace = true }
+uuid = { workspace = true }
